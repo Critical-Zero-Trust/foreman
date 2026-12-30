@@ -1,0 +1,291 @@
+#!/usr/bin/env bash
+# hold-naive -- NEGATIVE CONTROL for test_hold.sh. Never use it to hold anything.
+# A copy of ../hold in which the atomic mkdir is replaced by test-then-create, so that
+# the race test can show it is able to see a race.
+set -uo pipefail
+
+die() { echo "hold: $*" >&2; exit 2; }
+
+# probe PATH [link]: absent | dir | file | error. Only a missing path is "absent"; a stat
+# that fails for any other reason (a parent that cannot be searched) is "error", never free.
+probe() {
+  python3 -I -c '
+import os,stat,sys
+try: s=(os.lstat if sys.argv[2]=="link" else os.stat)(sys.argv[1])
+except (FileNotFoundError,NotADirectoryError): print("absent")
+except OSError: print("error")
+else: print("dir" if stat.S_ISDIR(s.st_mode) else "file")' "$1" "${2:-}"
+}
+
+git_main() { git worktree list --porcelain 2>/dev/null | awk '/^worktree /{print substr($0,10); exit}'; }
+
+# locate_config: sets CFG (file) and CFG_SRC (the step that chose it), or returns 1.
+# A named file is used or the tool stops; an unsearchable config folder is never skipped.
+locate_config() {
+  CFG=""; CFG_SRC=""
+  if [ -n "${FOREMAN_LOCKS_CONFIG+set}" ]; then
+    CFG="$FOREMAN_LOCKS_CONFIG"; CFG_SRC=FOREMAN_LOCKS_CONFIG; return 0
+  fi
+  local d
+  if [ -n "${FOREMAN_CONFIG_DIR:-}" ]; then
+    d="$FOREMAN_CONFIG_DIR"; probe_dir "$d" FOREMAN_CONFIG_DIR
+    if found_in "$d" FOREMAN_CONFIG_DIR; then CFG="$d/locks.json"; CFG_SRC=FOREMAN_CONFIG_DIR; return 0; fi
+  fi
+  if [ -n "${XDG_CONFIG_HOME:-}" ]; then d="$XDG_CONFIG_HOME/foreman"; CFG_SRC=XDG_CONFIG_HOME
+  elif [ -n "${HOME:-}" ]; then d="$HOME/.config/foreman"; CFG_SRC=HOME
+  else return 1; fi
+  probe_dir "$d" "$CFG_SRC"
+  if found_in "$d" "$CFG_SRC"; then CFG="$d/locks.json"; return 0; fi
+  CFG_SRC=""; return 1
+}
+found_in() { # dir source: is there a locks.json? Stops if that cannot be answered.
+  case "$(probe "$1/locks.json" link)" in
+    absent) return 1 ;;
+    dir|file) return 0 ;;
+    *) die "E-CONFIG-UNREADABLE $2 ($1)" ;;
+  esac
+}
+probe_dir() { # dir source
+  if [ -d "$1" ] && { [ ! -r "$1" ] || [ ! -x "$1" ]; }; then die "E-CONFIG-UNREADABLE $2 ($1)"; fi
+}
+
+load_config() { # prints the lock root (with {git_main} still in it) and the default lease
+  python3 -I -c '
+import json,os,sys
+path,src=sys.argv[1],sys.argv[2]
+def stop(msg):
+    sys.stderr.write("hold: %s\n" % msg); sys.exit(2)
+try:
+    with open(path,"rb") as f: raw=f.read()
+except Exception: stop("E-CONFIG-UNREADABLE %s (%s)" % (src,path))
+try: d=json.loads(raw.decode("utf-8"))
+except Exception: stop("E-CONFIG-JSON %s" % path)
+if not isinstance(d,dict): stop("E-CONFIG-TYPE (top level) in %s" % path)
+for k in sorted(d):
+    if k not in ("schema_version","lock_root","default_lease_minutes"):
+        stop("E-CONFIG-UNKNOWN-KEY %s in %s" % (k,path))
+def integer(k,default):
+    v=d.get(k,default)
+    if type(v) is not int: stop("E-CONFIG-TYPE %s in %s" % (k,path))
+    return v
+if integer("schema_version",1)!=1: stop("E-CONFIG-VERSION schema_version in %s" % path)
+lease=integer("default_lease_minutes",60)
+if not 1<=lease<=1440: stop("E-CONFIG-TYPE default_lease_minutes in %s" % path)
+root=d.get("lock_root")
+if not isinstance(root,str) or not root or "\n" in root or "\0" in root:
+    stop("E-CONFIG-TYPE lock_root in %s" % path)
+root=os.path.expanduser(root)
+if not root.startswith("{git_main}") and not os.path.isabs(root):
+    root=os.path.join(os.path.dirname(os.path.abspath(path)),root)
+print(root); print(lease)' "$1" "$2"
+}
+
+# resolve: sets R (lock root) and DEFAULT_LEASE, or stops with exit 2.
+resolve() {
+  DEFAULT_LEASE=60
+  [ -z "${FOREMAN_HOLD_ROOT+set}" ] || [ -n "$FOREMAN_HOLD_ROOT" ] || die "FOREMAN_HOLD_ROOT is set but empty"
+  [ -z "${FOREMAN_LOCKS_CONFIG+set}" ] || [ -n "$FOREMAN_LOCKS_CONFIG" ] || die "FOREMAN_LOCKS_CONFIG is set but empty"
+  if [ -n "${FOREMAN_HOLD_ROOT:-}" ]; then
+    R="$FOREMAN_HOLD_ROOT"
+    case "$R" in /*) ;; *) die "FOREMAN_HOLD_ROOT must be an absolute path: $R" ;; esac
+  else
+    locate_config || die "E-CONFIG-NONE no FOREMAN_HOLD_ROOT and no locks.json; run 'hold init' or see README.md"
+    local out main
+    out="$(load_config "$CFG" "$CFG_SRC")" || exit 2
+    R="${out%$'\n'*}"; DEFAULT_LEASE="${out##*$'\n'}"
+    case "$R" in *'{git_main}'*)
+      main="$(git_main)"
+      [ -n "$main" ] || die "not inside a git repository; cannot find the main checkout"
+      # not ${R//...}: bash 5.2 and later would expand a "&" in the path
+      R="$(python3 -I -c 'import sys; sys.stdout.write(sys.argv[1].replace("{git_main}",sys.argv[2]))' "$R" "$main")" ;;
+    esac
+  fi
+  [ -d "$R" ] || die "ledger not found: $R"
+  { [ -r "$R" ] && [ -x "$R" ]; } || die "ledger cannot be read or searched: $R"
+}
+
+do_init() {
+  [ $# -eq 0 ] || die "usage: hold init"
+  local target state
+  if locate_config && { [ -e "$CFG" ] || [ -L "$CFG" ]; }; then
+    die "a configuration already exists, not overwritten: $CFG"
+  fi
+  if [ -n "${FOREMAN_LOCKS_CONFIG+set}" ]; then
+    target="$FOREMAN_LOCKS_CONFIG"; [ -n "$target" ] || die "FOREMAN_LOCKS_CONFIG is set but empty"
+  elif [ -n "${FOREMAN_CONFIG_DIR:-}" ]; then target="$FOREMAN_CONFIG_DIR/locks.json"
+  elif [ -n "${XDG_CONFIG_HOME:-}" ]; then target="$XDG_CONFIG_HOME/foreman/locks.json"
+  else target="${HOME:?hold: HOME is not set}/.config/foreman/locks.json"; fi
+  state="${HOME:?hold: HOME is not set}/.local/state/foreman/holds"
+  mkdir -p "$state" "$(dirname "$target")" || die "cannot create $state or the folder of $target"
+  python3 -I -c '
+import sys
+with open(sys.argv[1],"x") as f:
+    f.write("{\n  \"schema_version\": 1,\n  \"lock_root\": \"~/.local/state/foreman/holds\",\n  \"default_lease_minutes\": 60\n}\n")' "$target" \
+    || die "cannot write $target"
+  echo "WROTE $target"
+  echo "LOCK-ROOT $state"
+}
+
+valid_key() { # system:namespace[:type[:id]] ; no slash, no ~, no whitespace
+  printf '%s' "$1" | grep -Eq '^[A-Za-z0-9._-]+(:[A-Za-z0-9._-]+){1,4}$'
+}
+slug() { printf '%s' "$1" | tr ':' '~'; }
+now() { date -u +%Y-%m-%dT%H:%M:%SZ; }
+plus() { python3 -I -c '
+import datetime,sys
+t=datetime.datetime.now(datetime.timezone.utc)+datetime.timedelta(minutes=int(sys.argv[1]))
+print(t.strftime("%Y-%m-%dT%H:%M:%SZ"))' "$1"; }
+expired() { # only a well-formed timestamp in the past expires; anything else counts as live
+  [[ "$1" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]] && [[ "$(now)" > "$1" ]]
+}
+valid_lease() { # whole minutes, 1 to 525600 (one year)
+  [[ "$1" =~ ^[0-9]{1,6}$ ]] && [ $((10#$1)) -ge 1 ] && [ $((10#$1)) -le 525600 ]
+}
+field() { python3 -I -c '
+import json,sys
+try: print(json.load(open(sys.argv[1])).get(sys.argv[2],""))
+except Exception: print("")' "$1" "$2"; }
+write_meta() { # dir key holder intent acquired expires renewals
+  python3 -I -c '
+import json,sys,os
+d=dict(key=sys.argv[2],holder=sys.argv[3],intent=sys.argv[4],acquired_at=sys.argv[5],
+       lease_expires_at=sys.argv[6],renewals=int(sys.argv[7]))
+t=sys.argv[1]+"/meta.json.tmp"
+json.dump(d,open(t,"w"),indent=2); os.replace(t,sys.argv[1]+"/meta.json")' "$@"
+}
+wait_meta() { # a directory that just won mkdir may not have meta.json yet
+  local i=0
+  while [ ! -s "$1/meta.json" ] && [ $i -lt 10 ]; do sleep 0.1; i=$((i+1)); done
+  [ -s "$1/meta.json" ]
+}
+
+cmd="${1:-}"; [ -n "$cmd" ] || die "usage: hold init|acquire|renew|release|check|list ..."
+shift
+[ "$cmd" != init ] || { do_init "$@"; exit 0; }
+resolve
+
+case "$cmd" in
+acquire)
+  [ $# -ge 3 ] || die "usage: hold acquire <key> <holder> <intent> [lease_minutes]"
+  key="$1"; holder="$2"; intent="$3"; lease="${4:-$DEFAULT_LEASE}"
+  valid_key "$key" || die "bad key: $key"
+  valid_lease "$lease" || die "bad lease: $lease (whole minutes, 1 to 525600)"
+  [ -n "$holder" ] && [ -n "$intent" ] || die "holder and intent are required"
+  dir="$R/$(slug "$key")"
+  tries=0
+  mx="$R/.reclaim.$(slug "$key")"
+  while :; do
+    # NAIVE (negative control): test-then-create instead of the atomic mkdir
+    if [ ! -d "$dir" ] && sleep 0.05 && mkdir -p "$dir" 2>/dev/null; then
+      expires="$(plus "$((10#$lease))")"
+      [ -n "$expires" ] || { rmdir "$dir" 2>/dev/null; die "cannot compute the lease expiry"; }
+      write_meta "$dir" "$key" "$holder" "$intent" "$(now)" "$expires" 0
+      echo "ACQUIRED $key by $holder until $(field "$dir/meta.json" lease_expires_at)"; exit 0
+    fi
+    if ! wait_meta "$dir"; then
+      echo "CONFLICT $key: a hold directory exists with no readable meta.json; not reclaimed. Ask the person who owns the repository."; exit 1
+    fi
+    exp="$(field "$dir/meta.json" lease_expires_at)"; prev="$(field "$dir/meta.json" holder)"
+    if expired "$exp" && [ $tries -lt 20 ]; then
+      # Reclaim under a per-key mutex and re-read inside it. Without the re-read, a racer
+      # that saw the expired meta earlier renames away the hold a faster racer has just
+      # taken (reproduced: eight racers, five "winners").
+      tries=$((tries+1))
+      if mkdir "$mx" 2>/dev/null; then
+        trap 'rmdir "$mx" 2>/dev/null; exit 130' INT TERM HUP
+        exp2="$(field "$dir/meta.json" lease_expires_at)"; prev2="$(field "$dir/meta.json" holder)"
+        if expired "$exp2"; then
+          echo "$(now) RECLAIM $key by $holder (prev_holder=$prev2, expired_at=$exp2)" >> "$R/RECLAIM.log"
+          mv "$dir" "$dir.stale.$$" 2>/dev/null && rm -rf "$dir.stale.$$"
+        fi
+        rmdir "$mx" 2>/dev/null
+        trap - INT TERM HUP
+      else
+        # Another reclaimer is at work. Only the process that made a mutex removes it: clearing
+        # one by its age could remove the mutex of a live reclaimer that has stalled.
+        sleep 0.1
+      fi
+      continue
+    fi
+    if expired "$exp" && [ -d "$mx" ]; then
+      echo "CONFLICT $key: the hold expired, but a reclaim is in progress or was left unfinished ($mx)."
+      echo "If no hold command is running, remove that folder and try again."; exit 1
+    fi
+    echo "CONFLICT $key is held by '$prev' until $exp. Intent: $(field "$dir/meta.json" intent)"
+    echo "Do not proceed. Do not release it. Ask the person who owns the repository."; exit 1
+  done ;;
+renew|release)
+  [ $# -ge 2 ] || die "usage: hold $cmd <key> <holder> [lease_minutes]"
+  key="$1"; holder="$2"; lease="${3:-$DEFAULT_LEASE}"
+  valid_key "$key" || die "bad key: $key"
+  [ "$cmd" = release ] || valid_lease "$lease" || die "bad lease: $lease (whole minutes, 1 to 525600)"
+  dir="$R/$(slug "$key")"
+  case "$(probe "$dir/meta.json")" in
+    absent|dir|file) ;;
+    *) die "hold cannot be read or searched: $dir" ;;
+  esac
+  [ -s "$dir/meta.json" ] || { echo "NOT-HELD $key"; exit 1; }
+  cur="$(field "$dir/meta.json" holder)"
+  if [ "$cur" != "$holder" ]; then
+    echo "REFUSED $key is held by '$cur', not '$holder'. Only the holder may $cmd."; exit 1
+  fi
+  if [ "$cmd" = release ]; then
+    mv "$dir" "$dir.released.$$" 2>/dev/null && rm -rf "$dir.released.$$"
+    echo "RELEASED $key by $holder"; exit 0
+  fi
+  n="$(field "$dir/meta.json" renewals)"; n=$(( ${n:-0} + 1 ))
+  expires="$(plus "$((10#$lease))")"
+  [ -n "$expires" ] || die "cannot compute the lease expiry"
+  write_meta "$dir" "$key" "$holder" "$(field "$dir/meta.json" intent)" \
+    "$(field "$dir/meta.json" acquired_at)" "$expires" "$n"
+  echo "RENEWED $key by $holder until $(field "$dir/meta.json" lease_expires_at)"; exit 0 ;;
+check)
+  [ $# -ge 1 ] || die "usage: hold check <key> [<key> ...]"
+  rc=0
+  for key in "$@"; do
+    valid_key "$key" || die "bad key: $key"
+    dir="$R/$(slug "$key")"
+    case "$(probe "$dir")" in
+      absent|file) echo "FREE $key"; continue ;;
+      dir) ;;
+      *) die "hold cannot be read or searched: $dir" ;;
+    esac
+    exp="$(field "$dir/meta.json" lease_expires_at)"
+    if expired "$exp"; then
+      echo "EXPIRED $key (was '$(field "$dir/meta.json" holder)', expired $exp)"
+    else
+      echo "HELD $key by '$(field "$dir/meta.json" holder)' until $exp: $(field "$dir/meta.json" intent)"; rc=1
+    fi
+  done
+  exit $rc ;;
+list)
+  # A hold that cannot be read must not drop out of the list. One that is released or
+  # reclaimed while this runs is gone, which is not an error.
+  python3 -I -c '
+import os,sys
+def gone(p):
+    try: os.stat(p)
+    except (FileNotFoundError,NotADirectoryError): return True
+    except OSError: return False
+    return False
+for d in sys.argv[1:]:
+    try:
+        if os.path.isdir(d):
+            os.listdir(d)
+        os.stat(os.path.join(d,"meta.json"))
+    except (FileNotFoundError,NotADirectoryError): continue
+    except OSError:
+        if gone(d): continue
+        sys.stderr.write("hold: hold cannot be read or searched: %s\n" % d); sys.exit(2)' "$R"/* || exit 2
+  shown=0
+  for m in "$R"/*/meta.json; do
+    [ -e "$m" ] || continue
+    exp="$(field "$m" lease_expires_at)"; key="$(field "$m" key)"
+    holder="$(field "$m" holder)"; intent="$(field "$m" intent)"
+    [ -e "$m" ] || continue # released while it was being read
+    st=LIVE; ! expired "$exp" || st=EXPIRED
+    echo "$st $key by '$holder' until $exp: $intent"; shown=1
+  done
+  [ $shown = 1 ] || echo "(no holds)" ;;
+*) die "unknown command: $cmd" ;;
+esac

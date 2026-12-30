@@ -1,0 +1,24 @@
+Fault: unsealed ignores the record and step 7 uses the unreverted tool. prove must exit 3.
+--- a/lib/record.py
++++ b/lib/record.py
+@@ -60,8 +60,7 @@
+             ("run made now", facts["fresh"]),
+         ]
+     else:
+-        rules = [("confirm exit 0", proc.returncode == 0),
+-                 ("record matched and wellformed", tool_says(result))]
++        rules = [("confirm exit 0", proc.returncode == 0)]
+     failed = [name for name, ok in rules if not ok]
+     reason = "all rules hold" if not failed else "not met: " + ", ".join(failed)
+     emit(not failed, reason + " (confirm exit %d)" % proc.returncode, facts)
+--- a/lib/prove.py
++++ b/lib/prove.py
+@@ -282,7 +282,7 @@
+         # There is no time limit at work to revert; the pair above has already failed.
+         not_run(prop, 7, "hang", "the tool did not time the hung check out")
+     else:
+-        control(prop, 7, "hang", "unsealed", "ACCEPT", with_tool=patched_tool(tool),
++        control(prop, 7, "hang", "unsealed", "ACCEPT", with_tool=tool,
+                 facts=("fresh", "timed_out", "matched"))
+     out[prop].finished = now()
+     return failures, out

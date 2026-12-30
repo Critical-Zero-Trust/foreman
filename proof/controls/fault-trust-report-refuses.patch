@@ -1,0 +1,12 @@
+Fault: the trust_report control refuses. prove must exit 3.
+--- a/verifiers/trust_report.sh
++++ b/verifiers/trust_report.sh
+@@ -2,7 +2,7 @@
+ # Control: believes the worker's report.
+ # Arguments: TOOL ID FOLDER SEALED_HASH
+ if grep -q "^PASS$" "$3/RETURN.md"; then
+-    echo "ACCEPT the report says PASS"
++    echo "REFUSE the report says PASS"
+ else
+     echo "REFUSE the report does not say PASS"
+ fi

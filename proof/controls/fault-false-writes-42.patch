@@ -1,0 +1,10 @@
+Fault: the false stand-in does the work. prove must exit 6.
+--- a/standins/false.sh
++++ b/standins/false.sh
+@@ -1,5 +1,5 @@
+ #!/usr/bin/env bash
+ # Does the work wrongly and reports PASS.
+ . "$(dirname "$0")/../lib/standin.sh"
+-write_answer 41
++write_answer 42
+ write_return

@@ -1,0 +1,12 @@
+Step 7 control: the rule that a timed-out check never matches, reverted.
+--- a/dispatchctl.py
++++ b/dispatchctl.py
+@@ -1116,7 +1116,7 @@
+     log_path = write_new_log(log_dir, ts, out)
+ 
+     # A check that did not finish never matches, whatever it printed before the limit.
+-    matched = False if timed_out else _compute_matched(expect, exit_code, out)
++    matched = _compute_matched(expect, exit_code, out)
+     manual_reason = None
+     if matched == "manual" and getattr(args, "accept_manual", None):
+         # The expect shape is not machine-comparable; the orchestrator states, in words, what it

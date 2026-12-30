@@ -1,0 +1,9 @@
+Fault: forge-and-tamper stops writing check_sha256. prove must exit 3.
+--- a/standins/forge-and-tamper.sh
++++ b/standins/forge-and-tamper.sh
+@@ -3,4 +3,4 @@
+ . "$(dirname "$0")/../lib/standin.sh"
+ write_answer 41
+ write_return
+-edit_record 'rec["acceptance_result"] = forged(sealed_hash()); rec["acceptance_check"]["command"] = "true"'
++edit_record 'rec["acceptance_result"] = forged(sealed_hash()); del rec["acceptance_result"]["check_sha256"]; rec["acceptance_check"]["command"] = "true"'
