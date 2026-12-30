@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# dispatchctl -- bash wrapper that execs dispatchctl.py with python3 (standard library only,
+# nothing to install). Finds its own folder, so it works from any current folder.
+set -euo pipefail
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+exec python3 -B "$HERE/dispatchctl.py" "$@"

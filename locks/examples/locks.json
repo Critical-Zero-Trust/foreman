@@ -1,0 +1,5 @@
+{
+  "schema_version": 1,
+  "lock_root": "~/.local/state/foreman/holds",
+  "default_lease_minutes": 60
+}

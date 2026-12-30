@@ -1,0 +1,11 @@
+Fault: matched is always false. prove must exit 5.
+--- a/dispatchctl.py
++++ b/dispatchctl.py
+@@ -1270,6 +1270,7 @@
+ 
+ 
+ def _compute_matched(expect, exit_code, stdout_text):
++    return False
+     if not isinstance(expect, dict):
+         return "manual"
+     known_keys = {"exit", "stdout_contains"}

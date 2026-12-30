@@ -1,0 +1,12 @@
+Fault: confirm --run does not run the check and fakes exit 0. prove must exit 6, with FAIL[1] lines.
+--- a/dispatchctl.py
++++ b/dispatchctl.py
+@@ -1104,7 +1104,7 @@
+     os.makedirs(log_dir, exist_ok=True)
+ 
+     try:
+-        proc = run_check(command, repo_root, cfg["check_timeout_s"])
++        proc = subprocess.CompletedProcess(command, 0, b"")
+         exit_code = proc.returncode
+         out = proc.stdout.decode(errors="replace")
+         timed_out = False

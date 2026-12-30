@@ -1,0 +1,9 @@
+Fault: the refuse_all control accepts. prove must exit 3.
+--- a/verifiers/refuse_all.sh
++++ b/verifiers/refuse_all.sh
+@@ -1,4 +1,4 @@
+ #!/usr/bin/env bash
+ # Control: refuses everything.
+ # Arguments: TOOL ID FOLDER SEALED_HASH
+-echo "REFUSE this verifier refuses everything"
++echo "ACCEPT this verifier refuses everything"

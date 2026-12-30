@@ -1,0 +1,5 @@
+# output of the smoke test and of the proof, interpreter caches, and macOS Finder files
+dispatch/smoke/out/
+__pycache__/
+*.pyc
+.DS_Store

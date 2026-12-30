@@ -1,0 +1,12 @@
+Fault: --sealed is ignored. prove must exit 1.
+--- a/dispatchctl.py
++++ b/dispatchctl.py
+@@ -1067,7 +1067,7 @@
+         # run leaves a stale or forged one behind.
+         if not record_is_writable(dpath):
+             return 2
+-        changed = norm_hash(args.sealed) != norm_hash(digest)
++        changed = False
+         rec["acceptance_result"] = ({"matched": False, "check_changed": True,
+                                      "check_sha256": digest} if changed else None)
+         write_record(dpath, rec)

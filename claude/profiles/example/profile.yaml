@@ -1,0 +1,17 @@
+schema_version: 1
+modules:
+  - header
+  - scope-discipline
+  - roles-and-delegation
+  - worker-brief
+  - scratch-handoff
+  - validation
+  - token-budget
+agents:
+  - critic
+  - worker-sonnet
+  - worker-haiku
+agent_parts: []
+project_rules: []
+values:
+  DISPATCH_RECORD_SOURCE: "the dispatch ledger"

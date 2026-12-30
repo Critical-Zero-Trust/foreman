@@ -1,0 +1,62 @@
+#!/bin/sh
+# Launcher for `claude-render`. Shell holds only checks, paths, environment build and start. All logic is Python.
+# Environment root: $CLAUDE_RENDER_VENV_ROOT, else claude-render/venvs under $XDG_CACHE_HOME or $HOME/.cache.
+set -eu
+
+# Never put the working directory or the script's folder on sys.path, for this interpreter and any it starts.
+export PYTHONSAFEPATH=1
+
+here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+lock="$here/requirements.txt"
+root=${CLAUDE_RENDER_VENV_ROOT:-${XDG_CACHE_HOME:-$HOME/.cache}/claude-render/venvs}
+
+py=""
+for candidate in python3.13 python3; do
+    if command -v "$candidate" >/dev/null 2>&1 &&
+        "$candidate" -B -c 'import sys; sys.exit(0 if sys.version_info[:2] == (3, 13) else 1)' 2>/dev/null; then
+        py=$candidate
+        break
+    fi
+done
+if [ -z "$py" ]; then
+    echo "claude-render: no Python 3.13 found (tried python3.13, python3)" >&2
+    exit 3
+fi
+
+if command -v sha256sum >/dev/null 2>&1; then
+    lock_sha=$(sha256sum "$lock" | cut -d ' ' -f 1)
+else
+    lock_sha=$(shasum -a 256 "$lock" | cut -d ' ' -f 1)
+fi
+short=$(printf '%s' "$lock_sha" | cut -c 1-16)
+env_dir="$root/claude-render-$short"
+
+if [ ! -f "$env_dir/launcher-marker.json" ]; then
+    mkdir -p "$root"
+    lock_dir="$root/.claude-render-build-lock-$short"
+    waited=0
+    until mkdir "$lock_dir" 2>/dev/null; do
+        waited=$((waited + 1))
+        if [ "$waited" -gt 300 ]; then
+            echo "claude-render: another build holds $lock_dir; if no build is running, remove that folder" >&2
+            exit 5
+        fi
+        sleep 1
+    done
+    trap 'rmdir "$lock_dir" 2>/dev/null || true' EXIT INT TERM
+    # Another process may have finished the build while this one waited.
+    if [ ! -f "$env_dir/launcher-marker.json" ]; then
+        rm -rf "$env_dir"
+        "$py" -P -m venv "$env_dir"
+        PIP_DISABLE_PIP_VERSION_CHECK=1 "$env_dir/bin/python" -P -m pip install --quiet --no-index --require-hashes -r "$lock"
+        "$env_dir/bin/python" -P -c '
+import json, sys
+json.dump({"asset": "claude-render", "lock_sha256": sys.argv[1],
+           "python": "%d.%d.%d" % sys.version_info[:3]}, open(sys.argv[2], "w"))
+' "$lock_sha" "$env_dir/launcher-marker.json"
+    fi
+    rmdir "$lock_dir" 2>/dev/null || true
+    trap - EXIT INT TERM
+fi
+
+PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$here" exec "$env_dir/bin/python" -B -P -m claude_render_tool "$@"

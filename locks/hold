@@ -1,0 +1,442 @@
+#!/usr/bin/env bash
+# hold -- acquire, renew, release, list and check advisory holds (leases) on named keys.
+# For any agent or person: one command per step. The protocol is in README.md beside
+# this file.
+#
+#   hold init                                             write a starter configuration
+#   hold acquire <key> <holder> <intent> [lease_minutes]   default lease: see configuration
+#   hold renew   <key> <holder> [lease_minutes]
+#   hold release <key> <holder>
+#   hold check   <key> [<key> ...]      exit 0 if none is held live, 1 if any is
+#   hold list                           every hold, live or expired
+#
+# The lock root (the folder that holds the ledger) is never guessed. The first of:
+#   1. FOREMAN_HOLD_ROOT                      the lock root itself, no file needed
+#   2. FOREMAN_LOCKS_CONFIG                   a locks.json
+#   3. $FOREMAN_CONFIG_DIR/locks.json
+#   4. $XDG_CONFIG_HOME/foreman/locks.json, else ~/.config/foreman/locks.json
+# None of them is exit 2. A lock root that is missing or cannot be read is exit 2:
+# this tool must never report a held key as free.
+#
+# Not here on purpose: force-release of a live hold held by someone else.
+#
+# mkdir is the atomic test-and-set. A stale hold is reclaimed by atomic rename and
+# logged to RECLAIM.log. renew, release and the reclaim change a hold that exists only
+# while they hold the mutex of its key (.reclaim.<slug>, also a mkdir). Portable to bash 3.2, BSD and GNU userlands.
+set -uo pipefail
+
+# The mutex goes before the line: a line that meets a closed pipe stops bash, and a second signal
+# could then keep the EXIT trap from removing it. drop_mutex leaves INT, TERM, HUP and QUIT ignored,
+# so they are set back before the line. Which of them then stops a write that blocks depends on the
+# shell.
+die() { drop_mutex; trap - INT TERM HUP QUIT; echo "hold: $*" >&2; exit 2; }
+
+# probe PATH [link]: absent | dir | file | error. Only a missing path is "absent"; a stat
+# that fails for any other reason (a parent that cannot be searched) is "error", never free.
+probe() {
+  python3 -I -B -c '
+import os,stat,sys
+try: s=(os.lstat if sys.argv[2]=="link" else os.stat)(sys.argv[1])
+except (FileNotFoundError,NotADirectoryError): print("absent")
+except OSError: print("error")
+else: print("dir" if stat.S_ISDIR(s.st_mode) else "file")' "$1" "${2:-}"
+}
+
+git_main() { git worktree list --porcelain 2>/dev/null | awk '/^worktree /{print substr($0,10); exit}'; }
+
+# locate_config: sets CFG (file) and CFG_SRC (the step that chose it), or returns 1.
+# A named file is used or the tool stops; an unsearchable config folder is never skipped.
+locate_config() {
+  CFG=""; CFG_SRC=""
+  if [ -n "${FOREMAN_LOCKS_CONFIG+set}" ]; then
+    CFG="$FOREMAN_LOCKS_CONFIG"; CFG_SRC=FOREMAN_LOCKS_CONFIG; return 0
+  fi
+  local d
+  if [ -n "${FOREMAN_CONFIG_DIR:-}" ]; then
+    d="$FOREMAN_CONFIG_DIR"; probe_dir "$d" FOREMAN_CONFIG_DIR
+    if found_in "$d" FOREMAN_CONFIG_DIR; then CFG="$d/locks.json"; CFG_SRC=FOREMAN_CONFIG_DIR; return 0; fi
+  fi
+  if [ -n "${XDG_CONFIG_HOME:-}" ]; then d="$XDG_CONFIG_HOME/foreman"; CFG_SRC=XDG_CONFIG_HOME
+  elif [ -n "${HOME:-}" ]; then d="$HOME/.config/foreman"; CFG_SRC=HOME
+  else return 1; fi
+  probe_dir "$d" "$CFG_SRC"
+  if found_in "$d" "$CFG_SRC"; then CFG="$d/locks.json"; return 0; fi
+  CFG_SRC=""; return 1
+}
+found_in() { # dir source: is there a locks.json? Stops if that cannot be answered.
+  case "$(probe "$1/locks.json" link)" in
+    absent) return 1 ;;
+    dir|file) return 0 ;;
+    *) die "E-CONFIG-UNREADABLE $2 ($1)" ;;
+  esac
+}
+probe_dir() { # dir source
+  if [ -d "$1" ] && { [ ! -r "$1" ] || [ ! -x "$1" ]; }; then die "E-CONFIG-UNREADABLE $2 ($1)"; fi
+}
+
+load_config() { # prints the lock root (with {git_main} still in it) and the default lease
+  python3 -I -B -c '
+import json,os,stat,sys
+path,src=sys.argv[1],sys.argv[2]
+def stop(msg):
+    sys.stderr.write("hold: %s\n" % msg); sys.exit(2)
+# never waits: opening a named pipe for reading would wait for a writer
+try:
+    fd=os.open(path,os.O_RDONLY|os.O_NONBLOCK)
+    if not stat.S_ISREG(os.fstat(fd).st_mode): raise ValueError("not a regular file")
+    with os.fdopen(fd,"rb") as f: raw=f.read()
+except Exception: stop("E-CONFIG-UNREADABLE %s (%s)" % (src,path))
+try: d=json.loads(raw.decode("utf-8"))
+except Exception: stop("E-CONFIG-JSON %s" % path)
+if not isinstance(d,dict): stop("E-CONFIG-TYPE (top level) in %s" % path)
+for k in sorted(d):
+    if k not in ("schema_version","lock_root","default_lease_minutes"):
+        stop("E-CONFIG-UNKNOWN-KEY %s in %s" % (k,path))
+def integer(k,default):
+    v=d.get(k,default)
+    if type(v) is not int: stop("E-CONFIG-TYPE %s in %s" % (k,path))
+    return v
+if integer("schema_version",1)!=1: stop("E-CONFIG-VERSION schema_version in %s" % path)
+lease=integer("default_lease_minutes",60)
+if not 1<=lease<=1440: stop("E-CONFIG-TYPE default_lease_minutes in %s" % path)
+root=d.get("lock_root")
+if not isinstance(root,str) or not root or "\n" in root or "\0" in root:
+    stop("E-CONFIG-TYPE lock_root in %s" % path)
+root=os.path.expanduser(root)
+if not root.startswith("{git_main}") and not os.path.isabs(root):
+    root=os.path.join(os.path.dirname(os.path.abspath(path)),root)
+print(root); print(lease)' "$1" "$2"
+}
+
+# resolve: sets R (lock root) and DEFAULT_LEASE, or stops with exit 2.
+resolve() {
+  DEFAULT_LEASE=60
+  [ -z "${FOREMAN_HOLD_ROOT+set}" ] || [ -n "$FOREMAN_HOLD_ROOT" ] || die "FOREMAN_HOLD_ROOT is set but empty"
+  [ -z "${FOREMAN_LOCKS_CONFIG+set}" ] || [ -n "$FOREMAN_LOCKS_CONFIG" ] || die "FOREMAN_LOCKS_CONFIG is set but empty"
+  if [ -n "${FOREMAN_HOLD_ROOT:-}" ]; then
+    R="$FOREMAN_HOLD_ROOT"
+    case "$R" in /*) ;; *) die "FOREMAN_HOLD_ROOT must be an absolute path: $R" ;; esac
+  else
+    locate_config || die "E-CONFIG-NONE no FOREMAN_HOLD_ROOT and no locks.json; run 'hold init' or see README.md"
+    local out main
+    out="$(load_config "$CFG" "$CFG_SRC")" || exit 2
+    R="${out%$'\n'*}"; DEFAULT_LEASE="${out##*$'\n'}"
+    case "$R" in *'{git_main}'*)
+      main="$(git_main)"
+      [ -n "$main" ] || die "not inside a git repository; cannot find the main checkout"
+      # not ${R//...}: bash 5.2 and later would expand a "&" in the path
+      R="$(python3 -I -B -c 'import sys; sys.stdout.write(sys.argv[1].replace("{git_main}",sys.argv[2]))' "$R" "$main")" ;;
+    esac
+  fi
+  [ -d "$R" ] || die "ledger not found: $R"
+  { [ -r "$R" ] && [ -x "$R" ]; } || die "ledger cannot be read or searched: $R"
+}
+
+do_init() {
+  [ $# -eq 0 ] || die "usage: hold init"
+  local target state
+  if locate_config && { [ -e "$CFG" ] || [ -L "$CFG" ]; }; then
+    die "a configuration already exists, not overwritten: $CFG"
+  fi
+  if [ -n "${FOREMAN_LOCKS_CONFIG+set}" ]; then
+    target="$FOREMAN_LOCKS_CONFIG"; [ -n "$target" ] || die "FOREMAN_LOCKS_CONFIG is set but empty"
+  elif [ -n "${FOREMAN_CONFIG_DIR:-}" ]; then target="$FOREMAN_CONFIG_DIR/locks.json"
+  elif [ -n "${XDG_CONFIG_HOME:-}" ]; then target="$XDG_CONFIG_HOME/foreman/locks.json"
+  else target="${HOME:?hold: HOME is not set}/.config/foreman/locks.json"; fi
+  state="${HOME:?hold: HOME is not set}/.local/state/foreman/holds"
+  mkdir -p "$state" "$(dirname "$target")" || die "cannot create $state or the folder of $target"
+  python3 -I -B -c '
+import sys
+with open(sys.argv[1],"x") as f:
+    f.write("{\n  \"schema_version\": 1,\n  \"lock_root\": \"~/.local/state/foreman/holds\",\n  \"default_lease_minutes\": 60\n}\n")' "$target" \
+    || die "cannot write $target"
+  echo "WROTE $target"
+  echo "LOCK-ROOT $state"
+}
+
+MAX_KEY=200 # the hold, mutex and rename names made from a longer key can pass 255 bytes
+valid_key() { # system:namespace[:type[:id]] ; no slash, no ~, no whitespace
+  # the whole value, not line by line as grep would: a newline must not pass
+  local re='^[A-Za-z0-9._-]+(:[A-Za-z0-9._-]+){1,4}$'
+  [[ "$1" =~ $re ]]
+}
+# A leading dot is refused: the slug would be a hidden folder, which list does not show,
+# and ".reclaim.<slug>" is the mutex of another key.
+check_key() {
+  valid_key "$1" || die "bad key: $1"
+  # a valid key is ASCII, so its characters are its bytes
+  [ ${#1} -le $MAX_KEY ] || die "bad key: a key is at most $MAX_KEY characters, this one has ${#1}"
+  case "$1" in .*) die "bad key: $1 (a key must not start with a dot)" ;; esac
+}
+one_line() { # name value: a newline would add a false line to the output of list
+  case "$2" in *$'\n'*|*$'\r'*) die "bad $1: a newline or carriage return is not allowed" ;; esac
+}
+slug() { printf '%s' "$1" | tr ':' '~'; }
+now() { date -u +%Y-%m-%dT%H:%M:%SZ; }
+plus() { python3 -I -B -c '
+import datetime,sys
+t=datetime.datetime.now(datetime.timezone.utc)+datetime.timedelta(minutes=int(sys.argv[1]))
+print(t.strftime("%Y-%m-%dT%H:%M:%SZ"))' "$1"; }
+expired() { # only a well-formed timestamp in the past expires; anything else counts as live
+  [[ "$1" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]] && [[ "$(now)" > "$1" ]]
+}
+valid_lease() { # whole minutes, 1 to 525600 (one year)
+  [[ "$1" =~ ^[0-9]{1,6}$ ]] && [ $((10#$1)) -ge 1 ] && [ $((10#$1)) -le 525600 ]
+}
+field() { # never waits: a meta.json that is not a regular file, a named pipe for example, reads as empty
+  python3 -I -B -c '
+import json,os,stat,sys
+try:
+    fd=os.open(sys.argv[1],os.O_RDONLY|os.O_NONBLOCK)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode): raise ValueError("not a regular file")
+        f=os.fdopen(fd,encoding="utf-8"); fd=-1
+        with f: print(json.load(f).get(sys.argv[2],""))
+    finally:
+        if fd>=0: os.close(fd)
+except Exception: print("")' "$1" "$2"; }
+write_meta() { # dir key holder intent acquired expires renewals
+  python3 -I -B -c '
+import json,sys,os
+d=dict(key=sys.argv[2],holder=sys.argv[3],intent=sys.argv[4],acquired_at=sys.argv[5],
+       lease_expires_at=sys.argv[6],renewals=int(sys.argv[7]))
+t=sys.argv[1]+"/meta.json.tmp"
+json.dump(d,open(t,"w"),indent=2); os.replace(t,sys.argv[1]+"/meta.json")' "$@"
+}
+# MUTEX names a mutex that this process made, and nothing else. drop_mutex clears it before the
+# rmdir: a signal between the two can then only leave the mutex, and never runs a second rmdir, which
+# could remove a mutex that another command has made since.
+MUTEX=""
+drop_mutex() { trap '' INT TERM HUP QUIT; local m="$MUTEX"; MUTEX=""; [ -z "$m" ] || rmdir "$m" 2>/dev/null; }
+# CHANGING is set around a helper that changes a hold under the mutex: the takeover mv, the release
+# mv and the renew write. A signal that hold does not trap can end hold while that helper still runs.
+# The EXIT trap then leaves the mutex, so that no other command can change the hold. die calls
+# drop_mutex itself, after its helper has returned, so it still removes the mutex. A trap of INT,
+# TERM, HUP or QUIT runs only after the helper has returned, so the takeover's trap clears CHANGING.
+CHANGING=""
+on_exit() { [ -z "$CHANGING" ] || MUTEX=""; drop_mutex; }
+# While a mutex is held, a signal trap first ignores INT, TERM, HUP and QUIT, then exits, and the
+# EXIT trap removes the mutex. Ignoring first matters: without it, a second signal that lands while
+# the EXIT trap is starting runs "exit" inside that trap, and the mutex stays. The signal trap must
+# not remove the mutex itself: bash 3.2 can run it in the child of a command substitution, which has
+# a copy of MUTEX. Such a child only ignores and exits, because a child does not run the EXIT trap.
+# die, NOT-HELD and REFUSED call drop_mutex before they write their line, and renew and release
+# before theirs, so that a signal or a closed pipe at that line finds the mutex already gone.
+# This covers one INT, TERM, HUP or QUIT. For any other stop, see "The mutex." in README.md.
+# try_mutex <mutex>: make it, or return 1. A signal that arrived while mkdir ran would end the
+# command before MUTEX named the folder, and the folder would stay. So INT, TERM, HUP and QUIT
+# are ignored from just before the mkdir until MUTEX is set. One of the four in that short time is
+# lost, and the command finishes normally. The caller sets its traps again.
+try_mutex() {
+  trap '' INT TERM HUP QUIT
+  mkdir "$1" 2>/dev/null || return 1
+  MUTEX="$1"
+}
+take_mutex() { # mutex key: wait up to about 5 s, then stop. Removed on exit and on a signal.
+  local i=0
+  trap on_exit EXIT
+  until try_mutex "$1"; do
+    trap 'trap "" INT TERM HUP QUIT; exit 130' INT TERM HUP QUIT
+    [ -e "$1" ] || [ -w "$R" ] || die "ledger cannot be written: $R"
+    if [ $i -ge 50 ]; then
+      [ -d "$1" ] || die "cannot make $1"
+      echo "CONFLICT $2: another hold command is changing this hold, or one left its mutex ($1)."
+      echo "If no hold command for this key and no helper of one is running (see \"The mutex.\" in locks/README.md), remove $1 and try again."; exit 1
+    fi
+    sleep 0.1; i=$((i+1))
+  done
+  trap 'trap "" INT TERM HUP QUIT; exit 130' INT TERM HUP QUIT
+}
+wait_meta() { # a directory that just won mkdir may not have meta.json yet
+  local i=0
+  while [ ! -s "$1/meta.json" ] && [ $i -lt 10 ]; do sleep 0.1; i=$((i+1)); done
+  [ -s "$1/meta.json" ]
+}
+
+cmd="${1:-}"; [ -n "$cmd" ] || die "usage: hold init|acquire|renew|release|check|list ..."
+shift
+[ "$cmd" != init ] || { do_init "$@"; exit 0; }
+resolve
+
+case "$cmd" in
+acquire)
+  [ $# -ge 3 ] || die "usage: hold acquire <key> <holder> <intent> [lease_minutes]"
+  key="$1"; holder="$2"; intent="$3"; lease="${4:-$DEFAULT_LEASE}"
+  check_key "$key"
+  valid_lease "$lease" || die "bad lease: $lease (whole minutes, 1 to 525600)"
+  [ -n "$holder" ] && [ -n "$intent" ] || die "holder and intent are required"
+  one_line holder "$holder"; one_line intent "$intent"
+  dir="$R/$(slug "$key")"
+  tries=0
+  mx="$R/.reclaim.$(slug "$key")"
+  while :; do
+    # A signal between the mkdir and meta.json would leave a hold folder that no verb removes,
+    # and one before the ACQUIRED line would leave a hold that its holder was not told about.
+    # So INT, TERM, HUP and QUIT are ignored from just before the mkdir until that line is out. If the
+    # command fails in between, die sets them back before its error line. The hold is then unchanged.
+    trap '' INT TERM HUP QUIT
+    if mkdir "$dir" 2>/dev/null; then
+      expires="$(plus "$((10#$lease))")"
+      [ -n "$expires" ] || { rmdir "$dir" 2>/dev/null; die "cannot compute the lease expiry"; }
+      write_meta "$dir" "$key" "$holder" "$intent" "$(now)" "$expires" 0 \
+        || { rm -rf "$dir"; die "cannot write the hold: $dir"; }
+      echo "ACQUIRED $key by $holder until $(field "$dir/meta.json" lease_expires_at)"; exit 0
+    fi
+    trap - INT TERM HUP QUIT
+    if ! wait_meta "$dir"; then
+      echo "CONFLICT $key: a hold directory exists with no readable meta.json; not reclaimed. Ask the person who owns the repository."; exit 1
+    fi
+    exp="$(field "$dir/meta.json" lease_expires_at)"; prev="$(field "$dir/meta.json" holder)"
+    if expired "$exp" && [ $tries -lt 20 ]; then
+      # Reclaim under a per-key mutex and re-read inside it. Without the re-read, a racer
+      # that saw the expired meta earlier renames away the hold a faster racer has just
+      # taken (reproduced: eight racers, five "winners").
+      tries=$((tries+1))
+      if try_mutex "$mx"; then
+        trap on_exit EXIT
+        trap 'trap "" INT TERM HUP QUIT; CHANGING=""; exit 130' INT TERM HUP QUIT
+        exp2="$(field "$dir/meta.json" lease_expires_at)"; prev2="$(field "$dir/meta.json" holder)"
+        if expired "$exp2"; then
+          echo "$(now) RECLAIM $key by $holder (prev_holder=$prev2, expired_at=$exp2)" >> "$R/RECLAIM.log"
+          # The old hold is moved to a name that starts with a dot. No key can have that slug,
+          # and list does not show it.
+          old="$R/.stale.$(slug "$key").$$"
+          CHANGING=1; mv "$dir" "$old" 2>/dev/null && rm -rf "$old"; CHANGING=""
+        fi
+        drop_mutex
+        trap - INT TERM HUP QUIT
+      else
+        trap - INT TERM HUP QUIT
+        # Another command has the mutex. Only the process that made a mutex removes it: clearing
+        # one by its age could remove the mutex of a live reclaimer that has stalled.
+        sleep 0.1
+      fi
+      continue
+    fi
+    if expired "$exp" && [ -d "$mx" ]; then
+      echo "CONFLICT $key: the hold expired, but a reclaim is in progress, or a hold command left its mutex ($mx)."
+      echo "If no hold command for this key and no helper of one is running (see \"The mutex.\" in locks/README.md), remove $mx and try again."; exit 1
+    fi
+    echo "CONFLICT $key is held by '$prev' until $exp. Intent: $(field "$dir/meta.json" intent)"
+    echo "Do not proceed. Do not release it. Ask the person who owns the repository."; exit 1
+  done ;;
+renew|release)
+  [ $# -ge 2 ] || die "usage: hold $cmd <key> <holder> [lease_minutes]"
+  key="$1"; holder="$2"; lease="${3:-$DEFAULT_LEASE}"
+  check_key "$key"
+  # An empty holder would match the empty holder that a meta.json which cannot be read gives.
+  [ -n "$holder" ] || die "holder is required"
+  one_line holder "$holder"
+  [ "$cmd" = release ] || valid_lease "$lease" || die "bad lease: $lease (whole minutes, 1 to 525600)"
+  dir="$R/$(slug "$key")"
+  case "$(probe "$dir/meta.json")" in
+    absent|dir|file) ;;
+    *) die "hold cannot be read or searched: $dir" ;;
+  esac
+  [ -s "$dir/meta.json" ] || { echo "NOT-HELD $key"; exit 1; }
+  # The holder is read and the hold is changed under the mutex: without it, a release and an
+  # acquire between the two let a renew write the old holder into the new hold.
+  take_mutex "$R/.reclaim.$(slug "$key")" "$key"
+  [ -s "$dir/meta.json" ] || { drop_mutex; trap - INT TERM HUP QUIT; echo "NOT-HELD $key"; exit 1; }
+  cur="$(field "$dir/meta.json" holder)"
+  if [ "$cur" != "$holder" ]; then
+    drop_mutex; trap - INT TERM HUP QUIT
+    echo "REFUSED $key is held by '$cur', not '$holder'. Only the holder may $cmd."; exit 1
+  fi
+  if [ "$cmd" = release ]; then
+    # Moved to a name that starts with a dot, as in a reclaim: no key can have that slug.
+    old="$R/.released.$(slug "$key").$$"
+    # From here INT, TERM, HUP and QUIT are ignored until the line is out, so none of these four leaves
+    # a release untold. Other stops can: see "The mutex." in README.md. If the move fails, die sets the
+    # four back before its error line. The hold is then unchanged.
+    trap '' INT TERM HUP QUIT
+    CHANGING=1; mv "$dir" "$old" 2>/dev/null \
+      || die "cannot release $key: the hold folder could not be moved: $dir"; CHANGING=""
+    rm -rf "$old"
+    drop_mutex
+    echo "RELEASED $key by $holder"; exit 0
+  fi
+  n="$(field "$dir/meta.json" renewals)"; n=$(( ${n:-0} + 1 ))
+  expires="$(plus "$((10#$lease))")"
+  [ -n "$expires" ] || die "cannot compute the lease expiry"
+  # As in release: the four are ignored from before the write until the line is out, or until die if
+  # the write fails.
+  trap '' INT TERM HUP QUIT; CHANGING=1
+  write_meta "$dir" "$key" "$holder" "$(field "$dir/meta.json" intent)" \
+    "$(field "$dir/meta.json" acquired_at)" "$expires" "$n" || die "cannot renew $key: the hold could not be written: $dir"
+  CHANGING=""
+  # read before the mutex goes: after that another command can change the hold
+  expires="$(field "$dir/meta.json" lease_expires_at)"
+  drop_mutex
+  echo "RENEWED $key by $holder until $expires"; exit 0 ;;
+check)
+  [ $# -ge 1 ] || die "usage: hold check <key> [<key> ...]"
+  rc=0
+  for key in "$@"; do
+    check_key "$key"
+    dir="$R/$(slug "$key")"
+    case "$(probe "$dir")" in
+      absent|file) echo "FREE $key"; continue ;;
+      dir) ;;
+      *) die "hold cannot be read or searched: $dir" ;;
+    esac
+    exp="$(field "$dir/meta.json" lease_expires_at)"
+    if expired "$exp"; then
+      echo "EXPIRED $key (was '$(field "$dir/meta.json" holder)', expired $exp)"
+    else
+      echo "HELD $key by '$(field "$dir/meta.json" holder)' until $exp: $(field "$dir/meta.json" intent)"; rc=1
+    fi
+  done
+  exit $rc ;;
+list)
+  # A hold that cannot be read must not drop out of the list, and neither must a hold folder with
+  # no readable meta.json. One that is released or reclaimed while this runs is gone, which is not
+  # an error. An expiry is read as expired() reads it: $(field ...) drops NUL characters and
+  # trailing newlines.
+  python3 -I -B -c '
+import json,os,re,signal,stat,sys,time
+signal.signal(signal.SIGPIPE,signal.SIG_DFL)
+sys.stdout.reconfigure(errors="backslashreplace")
+def gone(p):
+    try: os.stat(p)
+    except (FileNotFoundError,NotADirectoryError): return True
+    except OSError: return False
+    return False
+now=time.strftime("%Y-%m-%dT%H:%M:%SZ",time.gmtime())
+found=[]
+for d in sys.argv[1:]:
+    meta=os.path.join(d,"meta.json")
+    try:
+        folder=os.path.isdir(d)
+        if folder: os.listdir(d)
+        os.stat(meta)
+    except (FileNotFoundError,NotADirectoryError):
+        if not folder: continue
+    except OSError:
+        if gone(d): continue
+        sys.stderr.write("hold: hold cannot be read or searched: %s\n" % d); sys.exit(2)
+    found.append((d,meta))
+shown=False
+for d,meta in found:
+    try:
+        # never blocks: opening a named pipe for reading would wait for a writer
+        fd=os.open(meta,os.O_RDONLY|os.O_NONBLOCK)
+        if stat.S_ISREG(os.fstat(fd).st_mode):
+            with os.fdopen(fd,encoding="utf-8") as f: m=json.load(f)
+        else:
+            os.close(fd); m=None
+    except (OSError,ValueError,RecursionError): m=None
+    if not isinstance(m,dict):
+        try: made=os.stat(d).st_mtime
+        except OSError: continue
+        if not os.path.isdir(d): continue
+        key=os.path.basename(d).replace("~",":")
+        print("LIVE %s: no readable meta.json, hold folder %ds old (%s)" % (key,max(0,time.time()-made),d))
+    else:
+        exp=str(m.get("lease_expires_at","")).replace("\0","").rstrip("\n")
+        past=re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z",exp) and now>exp
+        print("%s %s by \x27%s\x27 until %s: %s" % ("EXPIRED" if past else "LIVE",m.get("key",""),m.get("holder",""),exp,m.get("intent","")))
+    shown=True
+if not shown: print("(no holds)")' "$R"/* || exit 2 ;;
+*) die "unknown command: $cmd" ;;
+esac

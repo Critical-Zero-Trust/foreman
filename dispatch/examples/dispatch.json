@@ -1,0 +1,6 @@
+{
+  "schema_version": 1,
+  "effort_roots": ["~/foreman-efforts"],
+  "abandoned_after_h": 24,
+  "check_timeout_s": 600
+}

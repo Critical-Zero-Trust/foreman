@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# prove -- show that the dispatch check decides by the check it was sealed with. See README.md.
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)" || exit 2
+for need in python3 git mktemp; do
+    command -v "$need" >/dev/null 2>&1 || { echo "prove: setup: $need is missing" >&2; exit 2; }
+done
+TOP="$(mktemp -d "${TMPDIR:-/tmp}/foreman-proof.XXXXXX")" || { echo "prove: setup: mktemp failed" >&2; exit 2; }
+trap 'rm -rf "$TOP"' EXIT
+trap 'exit 2' HUP INT TERM
+python3 -I -B "$HERE/lib/prove.py" "$HERE" "$TOP" "$@"
+rc=$?
+exit "$rc"

@@ -1,0 +1,12 @@
+Fault: a refused run leaves the old acceptance_result in place. prove must exit 1.
+--- a/dispatchctl.py
++++ b/dispatchctl.py
+@@ -1068,8 +1068,6 @@
+         if not record_is_writable(dpath):
+             return 2
+         changed = norm_hash(args.sealed) != norm_hash(digest)
+-        rec["acceptance_result"] = ({"matched": False, "check_changed": True,
+-                                     "check_sha256": digest} if changed else None)
+         write_record(dpath, rec)
+         if changed:
+             print(f"refused: E-CHECK-CHANGED {args.id}: the check to run is not the one that "

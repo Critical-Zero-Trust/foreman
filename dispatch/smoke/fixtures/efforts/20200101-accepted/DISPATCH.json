@@ -1,0 +1,30 @@
+{
+ "acceptance_check": {
+  "command": "true",
+  "expect": {
+   "exit": 0
+  }
+ },
+ "acceptance_result": {
+  "exit": 0,
+  "matched": true,
+  "wellformed": true
+ },
+ "agent_type": "worker",
+ "brief_sha256": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+ "confirmed_at": null,
+ "dispatch_id": "d-fixture-accepted",
+ "dispatched_at": "2020-01-01T00:00:00Z",
+ "expected_by": "2999-01-01T00:00:00Z",
+ "heartbeat_max_age_min": 15,
+ "issue": {
+  "project": "EXAMPLE",
+  "ref": "EXAMPLE#1"
+ },
+ "kind": "generic",
+ "mode": "A",
+ "model": "example-model",
+ "return_sha256": null,
+ "successor_of": null,
+ "validation": "VALIDATION.md"
+}
